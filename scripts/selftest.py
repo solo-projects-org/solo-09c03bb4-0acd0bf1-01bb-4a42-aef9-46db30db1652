@@ -11,12 +11,18 @@
  8. 写入失败（故障注入）-> 整批退回，照旧供数，无孤儿 Parquet
  9. 每次查询只打开所查街道的 Parquet（mock open 验证路径）
 10. 每条街道独立 Parquet 文件 + 版本化指针
+11. 查询选定版本后并发更正/撤回：仍按选定版本出数，旧文件在查询结束前不被回收
+12. 查询报错也释放读租约、回收已无人读的旧文件
+13. 旧文件名不被复用：并发更正不覆盖其他 Street 的现行文件
+14. 并发 10 批次串行一致性
+15. 并发更正 + 同名街道：读线程不串读、不读空，结束后无孤儿文件
 """
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -327,6 +333,226 @@ class NoiseFlowTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.data)
         entries = [e for e in self.store.state()["entries"] if e["alarm_no"] == "A-11004"]
         self.assertEqual(len(entries), 1)
+
+    # ---------- 12. 查询慢：选定版本后并发提交，仍按选定版本返回 ----------
+    def test_12_query_pinned_version_survives_concurrent_commit(self):
+        self.post("/submit", [
+            upsert("D-1", 1, "街道S", "2026-12-05T10:00:00Z", 70.0),
+            upsert("D-2", 1, "街道S", "2026-12-05T10:00:00Z", 71.0),
+        ])
+        old_file = next(f["parquet_file"] for f in self.store.state()["street_files"]
+                        if f["street"] == "街道S")
+
+        from app import storage as storage_mod
+
+        real_read_table = storage_mod.pq.read_table
+        commit_done = threading.Event()
+        seen_while_query = {}
+
+        def slow_read_table(source, *a, **kw):
+            # 模拟慢查询：已选定版本并登记租约，读取前让另一线程完成两次提交
+            self.assertIn(os.path.basename(str(source)), (old_file,),
+                          "查询应读取选定版本文件，而不是提交后的新指针")
+            self.assertTrue(os.path.exists(str(source)), "选定文件在读取前不得被回收")
+            # 在此期间提交改派 + 撤回（会切换指针并尝试回收旧文件）
+            self.post("/submit", [upsert("D-1", 2, "街道T", "2026-12-06T10:00:00Z", 75.0)])
+            self.post("/submit/withdraw", [{"alarm_no": "D-2", "revision": 2}])
+            commit_done.set()
+            table = real_read_table(source, *a, **kw)
+            seen_while_query["rows"] = table.num_rows
+            return table
+
+        with mock.patch.object(storage_mod.pq, "read_table", side_effect=slow_read_table):
+            body = self.store.query("街道S", "2026-12-05")
+
+        self.assertTrue(commit_done.is_set(), "查询期间提交必须能继续完成")
+        # 已选定 v1：改派/撤回前街道S 的两条记录都应按 v1 返回
+        self.assertEqual(body["parquet_version"], 1)
+        self.assertEqual(body["parquet_file"], old_file)
+        self.assertEqual(body["count"], 2)
+        self.assertEqual({x["alarm_no"] for x in body["records"]}, {"D-1", "D-2"})
+        self.assertEqual(seen_while_query["rows"], 2)
+
+        # 查询结束后旧文件已无人读 -> 被回收；后续查询按最新已提交版本
+        files = os.listdir(os.path.join(self.tmp, "parquet"))
+        self.assertNotIn(old_file, files, "查询结束后旧版本应被回收")
+        # 提交过程中的 GC 不得删掉被租约保护的文件：v2 也应还在
+        latest = {f["street"]: f["parquet_file"] for f in self.store.state()["street_files"]}
+        self.assertIn(latest["街道S"], files)
+
+        fresh = self.store.query("街道S", "2026-12-05")
+        self.assertEqual(fresh["count"], 0, "后续查询按最新已提交版本：D-1 改派、D-2 撤回")
+        moved = self.store.query("街道T", "2026-12-06")
+        self.assertEqual([x["alarm_no"] for x in moved["records"]], ["D-1"])
+
+    # ---------- 13. 查询报错也释放租约、回收旧文件 ----------
+    def test_13_query_error_releases_pin_and_gc(self):
+        self.post("/submit", [upsert("E-1", 1, "街道U", "2026-12-05T10:00:00Z", 70.0)])
+        old_file = next(f["parquet_file"] for f in self.store.state()["street_files"])
+
+        from app import storage as storage_mod
+
+        real_read_table = storage_mod.pq.read_table
+
+        def broken_read_table(source, *a, **kw):
+            # 其它线程提交新版本，旧指针被替换；随后本次查询读取失败
+            self.post("/submit", [upsert("E-1", 2, "街道V", "2026-12-06T10:00:00Z", 72.0)])
+            raise OSError("模拟读取失败")
+
+        with mock.patch.object(storage_mod.pq, "read_table", side_effect=broken_read_table):
+            with self.assertRaises(OSError):
+                self.store.query("街道U", "2026-12-05")
+
+        # 报错也必须释放租约并回收无人再读的旧文件
+        files = os.listdir(os.path.join(self.tmp, "parquet"))
+        self.assertNotIn(old_file, files, "查询报错后旧文件应被回收")
+        streets = {f["street"] for f in self.store.state()["street_files"]}
+        self.assertIn("街道V", streets, "报错后指针仍是最后一次成功提交的版本")
+        # 后续查询不受影响
+        q = self.store.query("街道V", "2026-12-06")
+        self.assertEqual(q["count"], 1)
+
+    # ---------- 14. 旧文件名不复用，不串到别的街道 ----------
+    def test_14_stale_filename_never_reused_across_streets(self):
+        # 两个街道清洗后可能撞名的场景：文件名带街道哈希，天然不撞
+        self.post("/submit", [
+            upsert("F-1", 1, "甲街道", "2026-12-05T10:00:00Z", 70.0),
+            upsert("F-2", 1, "乙街道", "2026-12-05T10:00:00Z", 71.0),
+        ])
+        files = {f["street"]: f["parquet_file"] for f in self.store.state()["street_files"]}
+        self.assertNotEqual(files["甲街道"], files["乙街道"])
+
+        # 反复更正甲街道：版本号单调增长，绝不回退复用已删除的旧名
+        versions = []
+        for rev in range(2, 6):
+            self.post("/submit", [upsert("F-1", rev, "甲街道", "2026-12-05T10:00:00Z", 70.0 + rev)])
+            f = next(f for f in self.store.state()["street_files"] if f["street"] == "甲街道")
+            versions.append(f["parquet_version"])
+            self.assertFalse(os.path.exists(
+                os.path.join(self.tmp, "parquet", f["parquet_file"] + ".tmp")))
+        self.assertEqual(versions, [2, 3, 4, 5])
+
+        # 乙街道的数据从未被甲街道的写入覆盖
+        q = self.store.query("乙街道", "2026-12-05")
+        self.assertEqual({x["alarm_no"] for x in q["records"]}, {"F-2"})
+        only_files = os.listdir(os.path.join(self.tmp, "parquet"))
+        self.assertTrue(all(f.endswith(".parquet") for f in only_files))
+
+    # ---------- 16. 并发更正 + 同名街道：不串读 ----------
+    def test_16_no_cross_street_leak_under_version_churn(self):
+        # 两个街道清洗后名称相近（含空格/斜杠会被清洗成下划线），文件名带哈希区分
+        street_a = "甲/街道"
+        street_b = "甲 街道"
+        self.post("/submit", [
+            upsert("C-1", 1, street_a, "2026-12-05T10:00:00Z", 70.0),
+            upsert("C-2", 1, street_b, "2026-12-05T10:00:00Z", 71.0),
+        ])
+        names = {f["street"]: f["parquet_file"] for f in self.store.state()["street_files"]}
+        self.assertEqual(set(names), {street_a, street_b})
+        self.assertNotEqual(names[street_a], names[street_b])
+
+        errors = []
+        stop = threading.Event()
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    qa = self.store.query(street_a, "2026-12-05")
+                    qb = self.store.query(street_b, "2026-12-05")
+                    if any(r["alarm_no"] != "C-1" for r in qa["records"]):
+                        errors.append(("A", qa["records"]))
+                    if any(r["alarm_no"] != "C-2" for r in qb["records"]):
+                        errors.append(("B", qb["records"]))
+                except Exception as exc:  # pragma: no cover - 失败时便于排查
+                    errors.append(repr(exc))
+
+        def writer():
+            for rev in range(2, 40):
+                self.post("/submit", [upsert("C-1", rev, street_a, "2026-12-05T10:00:00Z", 70.0)])
+
+        readers = [threading.Thread(target=reader) for _ in range(3)]
+        weight = threading.Thread(target=writer)
+        for t in readers:
+            t.start()
+        weight.start()
+        weight.join()
+        stop.set()
+        for t in readers:
+            t.join()
+
+        self.assertEqual(errors, [], f"并发更正期间出现串读/读空：{errors[:3]}")
+        # 结束时每个街道只保留一份现行文件
+        files = os.listdir(os.path.join(self.tmp, "parquet"))
+        self.assertEqual(len(files), 2)
+        self.assertFalse(any(f.endswith(".tmp") for f in files))
+
+    # ---------- 17. 写失败涉及多街道：各街道照旧供数 ----------
+    def test_17_failed_write_keeps_all_involved_streets_serving(self):
+        self.post("/submit", [
+            upsert("J-1", 1, "街道J1", "2026-12-05T10:00:00Z", 70.0),
+            upsert("J-2", 1, "街道J2", "2026-12-05T10:00:00Z", 71.0),
+        ])
+        before = {
+            "J1": self.store.query("街道J1", "2026-12-05"),
+            "J2": self.store.query("街道J2", "2026-12-05"),
+        }
+        config.FAULT_INJECT_AFTER_WRITE = True
+        try:
+            # 同批同时改派两条（涉及 J1、J2 与新街道 J3，写完后注入失败）
+            r = self.post("/submit", [
+                upsert("J-1", 2, "街道J3", "2026-12-06T10:00:00Z", 73.0),
+                upsert("J-2", 2, "街道J3", "2026-12-06T10:00:00Z", 74.0),
+            ])
+            self.assertEqual(r.status_code, 409)
+        finally:
+            config.FAULT_INJECT_AFTER_WRITE = False
+
+        # 两个原街道照旧供数，且内容与失败前一致（版本未推进）
+        for key, street in (("J1", "街道J1"), ("J2", "街道J2")):
+            after = self.store.query(street, "2026-12-05")
+            self.assertEqual(after["records"], before[key]["records"])
+            self.assertEqual(after["parquet_version"], before[key]["parquet_version"])
+        # 新街道无数据；失败的半成品/新版本文件全部清掉
+        self.assertEqual(self.store.query("街道J3", "2026-12-06")["count"], 0)
+        files = os.listdir(os.path.join(self.tmp, "parquet"))
+        self.assertEqual(len(files), 2)
+        self.assertFalse(any(f.endswith(".tmp") for f in files))
+        self.assertFalse(any("J3" in f for f in files))
+        # 失败的批次留痕
+        self.assertTrue(any(b["status"] == "rejected" for b in self.store.state()["batches"]))
+
+    # ---------- 15. 并发批次串行一致 ----------
+    def test_15_concurrent_batches_are_serializable(self):
+        results = {}
+        errors = []
+
+        def worker(i):
+            try:
+                results[i] = self.store.submit_batch("upsert", [
+                    upsert(f"G-{i:02d}", 1, f"并发街道{i}", "2026-12-05T10:00:00Z", 70.0 + i)
+                ])
+            except Exception as exc:  # pragma: no cover - 失败时便于排查
+                errors.append((i, exc))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertTrue(all(r["status"] == "accepted" for r in results.values()))
+        heads = {h["alarm_no"]: h for h in self.store.state()["heads"]}
+        self.assertEqual(len(heads), 10)
+        for i in range(10):
+            q = self.store.query(f"并发街道{i}", "2026-12-05")
+            self.assertEqual([r["alarm_no"] for r in q["records"]], [f"G-{i:02d}"])
+            self.assertEqual(q["records"][0]["sound_level"], 70.0 + i)
+        # 每个街道只保留一份现行文件，没有 .tmp 残留
+        files = os.listdir(os.path.join(self.tmp, "parquet"))
+        self.assertEqual(len(files), 10)
+        self.assertFalse(any(f.endswith(".tmp") for f in files))
+
 
 
 if __name__ == "__main__":

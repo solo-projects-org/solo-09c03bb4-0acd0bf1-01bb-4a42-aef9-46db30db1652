@@ -24,8 +24,15 @@ Flask 网页 + JSON API。**Parquet 按街道存明细，SQLite 管理提交与�
 
 ### 取数
 - 按 `street` + `utc_date`（`YYYY-MM-DD`）查询；
-- **每次查询只打开所查街道的现行 Parquet 文件**（SQLite 先查指针，再只读这一个文件，
+- **每次查询只打开所查街道的这一份 Parquet**（SQLite 先查指针并固定版本，再只读这一个文件，
   带 `event_date` 谓词下推）；
+- **查询按已提交版本出数**：查指针与登记读租约在同一事务完成，之后即使有更正/撤回
+  提交切换了指针，本次查询仍按选定的文件版本返回文件版本号和明细；慢查询期间
+  写入照常提交，后续查询按最新已提交版本出数；
+- **旧文件无人再读才回收**：已无指针、也无查询租约的旧版本文件在提交/查询结束时清理；
+  查询报错同样在 `finally` 释放租约并触发回收；
+- **文件名不复用**：文件名带街道原文短哈希且版本号只增不减，旧文件被回收后其路径
+  不会被别的街道或新批次占用，不会串读到对方告警；
 - 所有查询都跟同一份已提交数据走：未提交事务写的文件没有指针，外部不可见。
 
 ### 网页
@@ -42,6 +49,7 @@ Flask 网页 + JSON API。**Parquet 按街道存明细，SQLite 管理提交与�
 | SQLite `alarm_entries` | 全量版本留档（含迟到旧版、撤回 tombstone），主键 `(alarm_no, revision)`，内容哈希冲突检测 |
 | SQLite `alarm_heads` | 每个告警号的现行最高修订与现行归属/动作 |
 | SQLite `street_files` | 街道 → 现行 Parquet 文件路径/版本指针 |
+| SQLite `parquet_pins` | 查询读租约（查询打开文件期间持有，防止旧版本被回收） |
 | Parquet（每街道一文件） | 现行有效明细：`alarm_no, revision, street, event_time(UTC), event_date, sound_level` |
 
 提交流程（单写事务，`BEGIN IMMEDIATE` 串行化，gunicorn 单 worker 多线程）：
@@ -51,8 +59,10 @@ Flask 网页 + JSON API。**Parquet 按街道存明细，SQLite 管理提交与�
 3. 写 `alarm_entries`/推进 `alarm_heads`，只收集**真正受影响的街道**
    （新归属街道 + 改派/撤回前的旧街道）；
 4. 受影响街道各写一份**新版本不可变 Parquet**（先 `.tmp` 再原子 `rename`），
-   并在同一事务内切换 `street_files` 指针；
-5. 事务提交成功后才删除被替换的旧文件；任何一步失败则回滚并清理半成品，旧数据继续供数。
+   文件名带街道短哈希且版本号只增不减，并在同一事务内切换 `street_files` 指针；
+5. 事务提交成功后才回收被替换的旧文件；**查询打开文件期间持有读租约
+   （`parquet_pins`），旧文件有租约时不回收，查询结束（含报错）后释放**；
+   任何一步失败则回滚并清理半成品，旧数据继续供数。
 
 ## 三、启动方式
 
@@ -79,6 +89,7 @@ NOISE_DATA_DIR=./data python -m app.wsgi     # 开发服务器
 | 方法与路径 | 说明 |
 | --- | --- |
 | `POST /api/submit` | 成批报送，body 为记录数组 |
+| `POST /submit/upsert` | 网页「成批报送」表单入口（表单字段 `records` 放 JSON 文本） |
 | `POST /api/submit/withdraw` | 成批撤回，body 仅含 `alarm_no`/`revision` |
 | `POST /api/query` | 表单参数 `street`、`utc_date`，返回该街道当日明细 |
 | `GET  /api/state` | 批次/留档/现行归属/Parquet 指针全量视图 |
@@ -113,13 +124,15 @@ NOISE_DATA_DIR=./data python -m app.wsgi     # 开发服务器
 ## 五、自测
 
 ```bash
-python -I scripts/selftest.py          # 11 个端到端用例
+python -I scripts/selftest.py          # 17 个端到端用例
 python -I scripts/inspect_parquet.py <parquet目录> <文件名>   # 直读 Parquet 巡检
 ```
 
 覆盖场景：分头取数、乱序幂等、同键冲突/批内冲突整批退回、改街道换日只在新归属出数、
 迟到旧版留档不出数、撤回与撤回幂等、字段校验、故障注入回滚无孤儿文件、
-查询只打开目标街道文件（mock `read_table` 断言）、网页路由渲染、并发 10 批次串行一致性。
+查询只打开目标街道文件（mock `read_table` 断言）、查询选定版本后并发提交仍按选定版本出数、
+查询报错释放租约并回收旧文件、旧文件名不复用、并发更正+同名街道不串读、
+多街道写失败后各街道照旧供数、网页路由渲染、并发 10 批次串行一致性。
 
 ## 六、未完成项 / 已知边界
 

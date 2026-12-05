@@ -80,8 +80,8 @@
     <h2>③ 按街道 + UTC 日期分头取数（每次只打开该街道的 Parquet）</h2>
     <form method="post" action="/query">
       <div class="row">
-        <label>街道 <input type="text" name="street" value="{{ query_result.street if query_result else '朝阳门街道' }}" size="18"></label>
-        <label>UTC 日期 <input type="date" name="utc_date" value="{{ query_result.utc_date if query_result else '2026-12-05' }}"></label>
+        <label>街道 <input type="text" name="street" value="{{ query_form.street if query_form else (query_result.street if query_result else '朝阳门街道') }}" size="18"></label>
+        <label>UTC 日期 <input type="date" name="utc_date" value="{{ query_form.utc_date if query_form else (query_result.utc_date if query_result else '2026-12-05') }}"></label>
         <button type="submit">查询</button>
       </div>
     </form>

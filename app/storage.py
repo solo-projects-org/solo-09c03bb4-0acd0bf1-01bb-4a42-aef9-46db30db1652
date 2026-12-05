@@ -9,6 +9,9 @@
    维护每个告警号的现行最高修订与现行归属（街道/UTC 日）。
 3. 撤回也是一种版本（tombstone）；现行最高修订为撤回的告警不出数。
 4. 同号同修订内容一致 -> 原样重传只计一次；内容冲突 -> 整批退回。
+5. 查询先在同一读事务里选定「已提交版本」，并登记一次读租约（pin）；
+   打开/读取 Parquet 期间，后续提交即使切换了指针也不影响已选版本。
+   查询报错也释放租约；无人引用的旧文件在提交/查询结束时回收。
 """
 from __future__ import annotations
 
@@ -17,6 +20,8 @@ import json
 import os
 import re
 import sqlite3
+import threading
+import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from typing import Any, Iterable
@@ -74,6 +79,11 @@ CREATE TABLE IF NOT EXISTS street_files (
     parquet_version INTEGER NOT NULL,
     updated_at      TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS parquet_pins (
+    pin_id          TEXT PRIMARY KEY,
+    parquet_path    TEXT NOT NULL,
+    created_at      TEXT NOT NULL
+);
 """
 
 _FILENAME_RE = re.compile(r"[^0-9A-Za-z_\-一-鿿]+")
@@ -91,6 +101,13 @@ class BatchRejected(Exception):
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso_ts(text: str) -> float:
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
 
 
 def _content_hash(rec: dict) -> str:
@@ -130,15 +147,31 @@ def _request_hash(action: str, records: list[dict]) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-def _street_filename(street: str, version: int, taken: set[str]) -> str:
+def _versioned_name(street: str, version: int) -> str:
+    """街道 + 版本 -> 基础文件名（不含目录）。
+
+    文件名带街道原文的短哈希：即使两个街道清洗后同名也不会生成同一路径。
+    版本号对每个街道只增不减，旧版本文件被回收后其路径不会再被使用，
+    因此正在被查询读取的旧路径不会被别的批次/别的街道覆盖。
+    """
     base = _FILENAME_RE.sub("_", street).strip("_") or "street"
-    name = f"{base}__v{version}.parquet"
-    if name in taken:
-        # 不同街道清洗后撞名时追加短哈希消歧
-        digest = hashlib.sha256(street.encode("utf-8")).hexdigest()[:8]
-        name = f"{base}_{digest}__v{version}.parquet"
-    taken.add(name)
-    return name
+    digest = hashlib.sha256(street.encode("utf-8")).hexdigest()[:8]
+    return f"{base}_{digest}__v{version}.parquet"
+
+
+def _street_filename(street: str, version: int, parquet_dir: str) -> tuple[str, int]:
+    """新版本文件名：版本号单调递增，绝不覆盖磁盘上仍存在的文件。
+
+    正常情况下版本号 = 指针版本 + 1，不会与现存文件同名；若目录里残留
+    同名旧文件（例如异常中断后的半成品），就顺延到下一个未占用的版本号
+    （返回实际使用的版本号，指针按它登记）。
+    """
+    candidate_version = version
+    while True:
+        name = _versioned_name(street, candidate_version)
+        if not os.path.exists(os.path.join(parquet_dir, name)):
+            return name, candidate_version
+        candidate_version += 1
 
 
 class NoiseStore:
@@ -147,6 +180,8 @@ class NoiseStore:
         self.parquet_dir = parquet_dir or config.PARQUET_DIR
         os.makedirs(os.path.dirname(self.db_path) or ".", exist_ok=True)
         os.makedirs(self.parquet_dir, exist_ok=True)
+        # 进程内 GC 互斥；读租约存 SQLite（查询打开文件期间跨进程可见）
+        self._gc_lock = threading.Lock()
 
     # ---------- 连接与初始化 ----------
     @contextmanager
@@ -167,22 +202,59 @@ class NoiseStore:
         self.cleanup_orphan_files()
 
     def cleanup_orphan_files(self) -> None:
-        """删除未被任何街道指针引用的 parquet（回滚残留 / 历史版本）。"""
-        with self._connect() as conn:
-            referenced = {
-                row["parquet_path"] for row in conn.execute("SELECT parquet_path FROM street_files")
-            }
-        if not os.path.isdir(self.parquet_dir):
-            return
-        for fname in os.listdir(self.parquet_dir):
-            if not fname.endswith(".parquet"):
-                continue
-            full = os.path.join(self.parquet_dir, fname)
-            if full not in referenced:
-                try:
-                    os.remove(full)
-                except OSError:
-                    pass
+        """回收无人再读的旧版本 Parquet。
+
+        只删同时满足以下条件的文件：
+        - 未被任何 street_files 指针引用；
+        - 没有读租约（parquet_pins，查询打开/读取文件期间持有；
+          跨进程、进程重启后同样有效）。
+
+        GC 本身用 BEGIN IMMEDIATE 串行化：新查询登记租约与选择指针在同一
+        写事务内完成，因此不会出现「刚选中旧版本、还没登记就被删」的窗口。
+        每次提交/查询结束都会执行；读租约在查询 finally 中必然释放，
+        所以「无人再读」的文件会被紧接着的这次回收清掉。
+        """
+        with self._gc_lock:
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("BEGIN IMMEDIATE")
+                # 清理进程异常退出遗留的超期租约（正常查询在 finally 立即释放）
+                ttl_cutoff = (
+                    datetime.now(timezone.utc).timestamp() - config.PIN_TTL_SECONDS
+                )
+                stale = [
+                    row["pin_id"]
+                    for row in conn.execute("SELECT pin_id, created_at FROM parquet_pins")
+                    if _parse_iso_ts(row["created_at"]) < ttl_cutoff
+                ]
+                if stale:
+                    conn.executemany(
+                        "DELETE FROM parquet_pins WHERE pin_id=?", [(p,) for p in stale]
+                    )
+                referenced = {
+                    row["parquet_path"]
+                    for row in conn.execute("SELECT parquet_path FROM street_files")
+                }
+                pinned = {
+                    row["parquet_path"]
+                    for row in conn.execute("SELECT parquet_path FROM parquet_pins")
+                }
+                if os.path.isdir(self.parquet_dir):
+                    for fname in os.listdir(self.parquet_dir):
+                        if not (fname.endswith(".parquet") or fname.endswith(".parquet.tmp")):
+                            continue
+                        full = os.path.join(self.parquet_dir, fname)
+                        if full in referenced or full in pinned:
+                            continue
+                        try:
+                            os.remove(full)
+                        except OSError:
+                            pass
+                conn.commit()
+            finally:
+                conn.close()
 
     # ---------- 提交 ----------
     def submit_batch(self, action: str, raw_records: Any) -> dict:
@@ -343,24 +415,13 @@ class NoiseStore:
                         )
 
             # 3c) 为每个受影响街道重建不可变 Parquet，并切换指针
-            taken_names = {
-                os.path.basename(r["parquet_path"])
-                for r in conn.execute("SELECT parquet_path FROM street_files")
-            }
-            # 记录将被新指针替换掉的旧文件，提交成功后再删（提交失败则旧指针仍有效）
-            obsolete_files = [
-                r["parquet_path"]
-                for r in conn.execute("SELECT parquet_path FROM street_files WHERE street IN (%s)"
-                                      % ",".join("?" * len(affected_streets)),
-                                      sorted(affected_streets))
-            ] if affected_streets else []
             for street in sorted(affected_streets):
                 rows = conn.execute(
                     "SELECT alarm_no, head_revision, street, event_time, sound_level "
                     "FROM alarm_heads WHERE current_action='upsert' AND street=? ORDER BY alarm_no",
                     (street,),
                 ).fetchall()
-                new_path = self._write_street_parquet(street, rows, conn, taken_names)
+                new_path = self._write_street_parquet(street, rows, conn)
                 written_files.append(new_path)
 
             if config.FAULT_INJECT_AFTER_WRITE:
@@ -380,11 +441,12 @@ class NoiseStore:
             raise BatchRejected(reason) from exc
         finally:
             conn.close()
+            # 失败批次删掉半成品后，指针仍指向旧文件，旧数据照旧供数；
+            # 顺带回收无人读的残留半成品/旧版本。
+            self._safe_cleanup()
 
-        # 提交已成功，旧版本 Parquet 不再被任何指针引用，清理掉
-        for old_path in obsolete_files:
-            if old_path not in written_files:
-                self._safe_unlink([old_path])
+        # 提交已成功：旧指针指向的文件已无引用，回收（仍在读租约中的文件保留）
+        self._safe_cleanup()
 
         return {
             "status": "accepted",
@@ -394,13 +456,13 @@ class NoiseStore:
         }
 
     def _write_street_parquet(
-        self, street: str, rows: Iterable[sqlite3.Row], conn: sqlite3.Connection, taken: set[str]
+        self, street: str, rows: Iterable[sqlite3.Row], conn: sqlite3.Connection
     ) -> str:
         prev = conn.execute(
             "SELECT parquet_path, parquet_version FROM street_files WHERE street=?", (street,)
         ).fetchone()
         version = (prev["parquet_version"] + 1) if prev else 1
-        fname = _street_filename(street, version, taken)
+        fname, version = _street_filename(street, version, self.parquet_dir)
         final_path = os.path.join(self.parquet_dir, fname)
         tmp_path = final_path + ".tmp"
 
@@ -456,9 +518,61 @@ class NoiseStore:
             except OSError:
                 pass
 
+    def _safe_cleanup(self) -> None:
+        """GC 失败不应影响本次提交/查询结果（数据已提交或已回滚）。"""
+        try:
+            self.cleanup_orphan_files()
+        except Exception:
+            pass
+
     # ---------- 查询 ----------
+    @contextmanager
+    def _pinned_version(self, street: str):
+        """在同一写事务里选定已提交版本并登记读租约。
+
+        期间即便有更正/撤回批次提交并切换了指针，本次查询仍按已选定
+        版本读取该街道的唯一一份 Parquet；租约保证 GC 不会提前删掉它。
+        """
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        pin_id = uuid.uuid4().hex
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT parquet_path, parquet_version FROM street_files WHERE street=?", (street,)
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                yield None
+                return
+            path = row["parquet_path"]
+            version = row["parquet_version"]
+            conn.execute(
+                "INSERT INTO parquet_pins(pin_id, parquet_path, created_at) VALUES (?, ?, ?)",
+                (pin_id, path, now_iso()),
+            )
+            conn.commit()
+            try:
+                yield (path, version, pin_id)
+            finally:
+                self._release_pin(pin_id)
+        finally:
+            conn.close()
+
+    def _release_pin(self, pin_id: str) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM parquet_pins WHERE pin_id=?", (pin_id,))
+                conn.commit()
+        except sqlite3.Error:
+            pass
+        # 查询报错/正常结束都到这里：立即尝试回收已无人读的旧文件。
+        # 回收失败不能掩盖本次查询自身的异常（例如读取报错）。
+        self._safe_cleanup()
+
     def query(self, street: str, utc_day: str) -> dict:
-        """按街道 + UTC 日期取数；只打开所查街道的现行 Parquet。"""
+        """按街道 + UTC 日期取数；只打开所查街道的已提交 Parquet。"""
         try:
             target_day = date.fromisoformat(utc_day)
         except (ValueError, TypeError) as exc:
@@ -467,36 +581,33 @@ class NoiseStore:
             raise ValidationError("street 不能为空")
         street = street.strip()
 
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT parquet_path, parquet_version FROM street_files WHERE street=?", (street,)
-            ).fetchone()
-            if row is None:
+        with self._pinned_version(street) as selected:
+            if selected is None:
                 return {"street": street, "utc_date": target_day.isoformat(), "count": 0, "records": []}
-            parquet_path = row["parquet_path"]
-            parquet_version = row["parquet_version"]
+            parquet_path, parquet_version, _pin_id = selected
 
-        # 连接已关闭，仅打开这一个街道的现行 Parquet 文件
-        table = pq.read_table(
-            parquet_path,
-            columns=["alarm_no", "revision", "street", "event_time", "event_date", "sound_level"],
-            filters=[("event_date", "=", target_day)],
-        )
-        records = []
-        cols = table.to_pydict()
-        for i in range(table.num_rows):
-            dt: datetime = cols["event_time"][i]
-            records.append(
-                {
-                    "alarm_no": cols["alarm_no"][i],
-                    "revision": cols["revision"][i],
-                    "street": cols["street"][i],
-                    "event_time": dt.astimezone(timezone.utc).isoformat(),
-                    "utc_date": cols["event_date"][i].isoformat(),
-                    "sound_level": cols["sound_level"][i],
-                }
+            # 仅打开这一个街道、这一份已提交版本的 Parquet
+            table = pq.read_table(
+                parquet_path,
+                columns=["alarm_no", "revision", "street", "event_time", "event_date", "sound_level"],
+                filters=[("event_date", "=", target_day)],
             )
-        records.sort(key=lambda r: r["alarm_no"])
+            records = []
+            cols = table.to_pydict()
+            for i in range(table.num_rows):
+                dt: datetime = cols["event_time"][i]
+                records.append(
+                    {
+                        "alarm_no": cols["alarm_no"][i],
+                        "revision": cols["revision"][i],
+                        "street": cols["street"][i],
+                        "event_time": dt.astimezone(timezone.utc).isoformat(),
+                        "utc_date": cols["event_date"][i].isoformat(),
+                        "sound_level": cols["sound_level"][i],
+                    }
+                )
+            records.sort(key=lambda r: r["alarm_no"])
+
         return {
             "street": street,
             "utc_date": target_day.isoformat(),

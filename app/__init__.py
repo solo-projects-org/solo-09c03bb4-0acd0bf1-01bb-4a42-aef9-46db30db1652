@@ -35,6 +35,7 @@ def create_app() -> Flask:
         return render_template("index.html")
 
     @app.post("/submit")
+    @app.post("/submit/upsert")  # 网页「成批报送」表单入口
     @app.post("/api/submit")
     def submit_upsert():
         return _handle_submit(ACTION_UPSERT)
@@ -52,14 +53,22 @@ def create_app() -> Flask:
         return jsonify(result), 200
 
     def _handle_submit(action: str):
+        rendered_payload = ""
         try:
             payload = _parse_payload()
+            # 网页表单提交失败时回填原文本，方便直接修改后重试
+            rendered_payload = request.form.get("records", "")
             result = store.submit_batch(action, payload)
         except (ValidationError, BatchRejected) as exc:
             status = 409 if isinstance(exc, BatchRejected) and exc.rejected else 400
             if _wants_json():
                 return jsonify({"status": "rejected", "error": str(exc)}), status
-            return render_template("index.html", error=str(exc), active_tab=action), status
+            return render_template(
+                "index.html",
+                error=str(exc),
+                active_tab=action,
+                form_payload=rendered_payload,
+            ), status
         if _wants_json():
             return jsonify(result), 200
         return render_template(
@@ -76,7 +85,12 @@ def create_app() -> Flask:
         except ValidationError as exc:
             if _wants_json():
                 return jsonify({"error": str(exc)}), 400
-            return render_template("index.html", error=str(exc), active_tab="query"), 400
+            return render_template(
+                "index.html",
+                error=str(exc),
+                active_tab="query",
+                query_form={"street": street, "utc_date": utc_date},
+            ), 400
 
     @app.route("/query", methods=["GET", "POST"])
     def query():
