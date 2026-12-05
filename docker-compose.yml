@@ -1,0 +1,18 @@
+services:
+  noise-alert:
+    build: .
+    image: construction-noise-alert:latest
+    container_name: construction-noise-alert
+    ports:
+      - "8000:8000"
+    environment:
+      NOISE_DATA_DIR: /data
+      NOISE_FAULT_AFTER_WRITE: "0"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5

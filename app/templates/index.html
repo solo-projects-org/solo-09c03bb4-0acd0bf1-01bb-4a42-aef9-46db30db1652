@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>施工噪声告警改派 · 报送与取数</title>
+  <style>
+    :root { --line:#d7dde5; --bg:#f5f7fa; --blue:#1f5fbf; --red:#b42318; --green:#067647; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif; background:var(--bg); color:#1d2939; }
+    header { background:#102a56; color:#fff; padding:16px 24px; }
+    header h1 { margin:0; font-size:19px; }
+    header p { margin:6px 0 0; font-size:13px; opacity:.82; }
+    main { max-width:1080px; margin:20px auto; padding:0 16px; }
+    .tabs { display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }
+    .tabs a { padding:8px 16px; border:1px solid var(--line); border-radius:8px; text-decoration:none; color:#344054; background:#fff; font-size:14px; }
+    .tabs a.active { background:var(--blue); color:#fff; border-color:var(--blue); }
+    .card { background:#fff; border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+    h2 { margin:0 0 12px; font-size:16px; }
+    textarea { width:100%; min-height:210px; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; border:1px solid var(--line); border-radius:8px; padding:10px; }
+    input[type=text],input[type=date] { padding:8px 10px; border:1px solid var(--line); border-radius:8px; font-size:14px; }
+    button { padding:9px 18px; border:0; border-radius:8px; background:var(--blue); color:#fff; font-size:14px; cursor:pointer; }
+    button.ghost { background:#fff; color:var(--blue); border:1px solid var(--blue); }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+    .hint { font-size:12px; color:#667085; margin-top:8px; }
+    .ok { border-left:4px solid var(--green); background:#ecfdf3; padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:14px; }
+    .err { border-left:4px solid var(--red); background:#fef3f2; padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:14px; white-space:pre-wrap; }
+    pre { background:#0b1220; color:#d6e2ff; padding:14px; border-radius:8px; overflow:auto; font-size:12.5px; max-height:420px; }
+    table { border-collapse:collapse; width:100%; font-size:13px; }
+    th,td { border:1px solid var(--line); padding:7px 9px; text-align:left; }
+    th { background:#f2f4f7; }
+    .muted { color:#667085; font-size:12px; }
+    code { background:#f2f4f7; padding:1px 5px; border-radius:4px; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>施工噪声告警改派 — 报送 / 撤回 / 按街道·UTC 日取数</h1>
+  <p>Parquet 按报送街道存明细（不可变版本化），SQLite 管理提交与检索；同号同修订原样重传只计一次，冲突或写入失败整批退回。</p>
+</header>
+<main>
+  {% set tab = active_tab or 'upsert' %}
+  <nav class="tabs">
+    <a href="#submit-upsert" class="{{ 'active' if tab=='upsert' }}">成批报送</a>
+    <a href="#submit-withdraw" class="{{ 'active' if tab=='withdraw' }}">撤回</a>
+    <a href="#query" class="{{ 'active' if tab=='query' }}">按街道/UTC 日取数</a>
+    <a href="/state" target="_blank">系统状态（留档与现行归属）</a>
+  </nav>
+
+  {% if error %}<div class="err">✗ {{ error }}</div>{% endif %}
+
+  <section class="card" id="submit-upsert">
+    <h2>① 成批报送（告警号 / 整数修订号 / 街道 / UTC 时刻 / 声级）</h2>
+    <form method="post" action="/submit/upsert">
+      <textarea name="records" spellcheck="false">{{ form_payload or '' }}</textarea>
+      <div class="row">
+        <button type="submit">提交本批</button>
+        <button type="button" class="ghost" onclick="fillSample('upsert')">填入样例①：初次报送（两街道）</button>
+        <button type="button" class="ghost" onclick="fillSample('move')">填入样例②：A-1001 改派换街道+换日（rev=2）</button>
+        <button type="button" class="ghost" onclick="fillSample('dup')">填入样例③：原样重传（幂等）</button>
+        <button type="button" class="ghost" onclick="fillSample('conflict')">填入样例④：同号同修订内容冲突（应整批退回）</button>
+      </div>
+      <p class="hint">时间用 ISO 8601 且带 <code>Z</code>（UTC）；不带时区也按 UTC 处理。更正直接用更高 revision 换街道/换日即可。</p>
+    </form>
+  </section>
+
+  <section class="card" id="submit-withdraw">
+    <h2>② 撤回（只填告警号和修订号）</h2>
+    <form method="post" action="/submit/withdraw">
+      <textarea name="records" spellcheck="false"></textarea>
+      <div class="row">
+        <button type="submit">提交撤回</button>
+        <button type="button" class="ghost" onclick="fillSample('withdraw')">填入样例：撤回 A-1002（rev=2）</button>
+      </div>
+      <p class="hint">撤回是该告警号的最高修订（tombstone）；撤回后的告警在任何街道/日期都不出数。</p>
+    </form>
+  </section>
+
+  <section class="card" id="query">
+    <h2>③ 按街道 + UTC 日期分头取数（每次只打开该街道的 Parquet）</h2>
+    <form method="post" action="/query">
+      <div class="row">
+        <label>街道 <input type="text" name="street" value="{{ query_result.street if query_result else '朝阳门街道' }}" size="18"></label>
+        <label>UTC 日期 <input type="date" name="utc_date" value="{{ query_result.utc_date if query_result else '2026-12-05' }}"></label>
+        <button type="submit">查询</button>
+      </div>
+    </form>
+  </section>
+
+  {% if message %}
+  <section class="card">
+    <h2>提交结果</h2>
+    <div class="ok">✓ 已受理（幂等重传也会在这里提示）</div>
+    <pre>{{ message }}</pre>
+  </section>
+  {% endif %}
+
+  {% if query_result %}
+  <section class="card">
+    <h2>取数结果 · {{ query_result.street }} / {{ query_result.utc_date }}</h2>
+    <p class="muted">
+      命中 {{ query_result.count }} 条；
+      读取文件 <code>{{ query_result.parquet_file or '（该街道尚无 Parquet）' }}</code>
+      {% if query_result.parquet_version %}（版本 v{{ query_result.parquet_version }}）{% endif %}
+    </p>
+    {% if query_result.records %}
+    <table>
+      <thead><tr><th>告警号</th><th>现行修订</th><th>街道</th><th>UTC 时刻</th><th>声级 dB</th></tr></thead>
+      <tbody>
+      {% for r in query_result.records %}
+        <tr><td>{{ r.alarm_no }}</td><td>{{ r.revision }}</td><td>{{ r.street }}</td><td>{{ r.event_time }}</td><td>{{ r.sound_level }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">该街道当日无现行有效告警（已撤回的告警不出数）。</p>
+    {% endif %}
+  </section>
+  {% endif %}
+</main>
+
+<script>
+const SAMPLES = {
+  upsert: [
+    {"alarm_no": "A-1001", "revision": 1, "street": "朝阳门街道", "event_time": "2026-12-05T01:12:30Z", "sound_level": 78.4},
+    {"alarm_no": "A-1002", "revision": 1, "street": "朝阳门街道", "event_time": "2026-12-05T03:40:00Z", "sound_level": 82.1},
+    {"alarm_no": "A-1003", "revision": 1, "street": "建国门街道", "event_time": "2026-12-05T15:05:10Z", "sound_level": 75.0}
+  ],
+  move: [
+    {"alarm_no": "A-1001", "revision": 2, "street": "建国门街道", "event_time": "2026-12-06T02:20:00Z", "sound_level": 79.9}
+  ],
+  dup: [
+    {"alarm_no": "A-1001", "revision": 1, "street": "朝阳门街道", "event_time": "2026-12-05T01:12:30Z", "sound_level": 78.4}
+  ],
+  conflict: [
+    {"alarm_no": "A-1001", "revision": 1, "street": "朝阳门街道", "event_time": "2026-12-05T01:12:30Z", "sound_level": 99.9}
+  ],
+  withdraw: [
+    {"alarm_no": "A-1002", "revision": 2}
+  ]
+};
+function fillSample(key) {
+  const target = key === 'withdraw'
+    ? document.querySelector('#submit-withdraw textarea')
+    : document.querySelector('#submit-upsert textarea');
+  target.value = JSON.stringify(SAMPLES[key], null, 2);
+  target.scrollIntoView({behavior: 'smooth', block: 'center'});
+}
+</script>
+</body>
+</html>
